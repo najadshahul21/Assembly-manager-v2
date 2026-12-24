@@ -264,6 +264,16 @@ export interface LegislativeBill {
   billSubType?: LegislativeBillSubType;
   votes: {[personId: string]: 'yes' | 'no' | 'neutral'};
   status: 'Passed' | 'Rejected' | 'Withheld';
+  votingEnded?: boolean;
+  votingEndedAt?: number;
+  frozenStatus?: 'Passed' | 'Rejected' | 'Withheld';
+  frozenCounts?: {
+    yes: number;
+    no: number;
+    neutral: number;
+    totalVoted: number;
+    yesPct: number;
+  };
   createdAt: number;
   updatedAt: number;
 }

@@ -11,6 +11,7 @@ import {
   Info,
   Shield,
   Gavel,
+  Lock,
 } from 'lucide-react';
 import { LegislativeBill, Assembly, Person, Designation } from '../types';
 import { firestoreService } from '../firestoreService';
@@ -43,6 +44,8 @@ export const BillsList: React.FC<BillsListProps> = ({
   const [selectedBillId, setSelectedBillId] = useState<string | null>(null);
   const [isVotingMode, setIsVotingMode] = useState<boolean>(true);
   const [voteNotice, setVoteNotice] = useState<string | null>(null);
+  const [confirmEndBill, setConfirmEndBill] = useState<LegislativeBill | null>(null);
+  const [isFreezingBill, setIsFreezingBill] = useState<boolean>(false);
   const [localBills, setLocalBills] = useState<LegislativeBill[]>(bills);
 
   useEffect(() => {
@@ -68,7 +71,22 @@ export const BillsList: React.FC<BillsListProps> = ({
     return members;
   };
 
+  const getDisplayStatus = (bill: LegislativeBill): 'Passed' | 'Rejected' | 'Withheld' => {
+    if (bill.votingEnded && bill.frozenStatus) return bill.frozenStatus;
+    return bill.status;
+  };
+
   const getVoteStats = (bill: LegislativeBill) => {
+    if (bill.votingEnded && bill.frozenCounts) {
+      return {
+        yesCount: bill.frozenCounts.yes,
+        noCount: bill.frozenCounts.no,
+        neutralCount: bill.frozenCounts.neutral,
+        totalVoted: bill.frozenCounts.totalVoted,
+        yesPct: bill.frozenCounts.yesPct,
+      };
+    }
+
     const billVotes = bill.votes || {};
     let yesCount = 0;
     let noCount = 0;
@@ -88,6 +106,10 @@ export const BillsList: React.FC<BillsListProps> = ({
 
   const handleVote = async (bill: LegislativeBill, personId: string, vote: 'yes' | 'no' | 'neutral') => {
     setVoteNotice(null);
+    if (bill.votingEnded) {
+      setVoteNotice('Voting has ended for this bill. The record is frozen and cannot be edited.');
+      return;
+    }
     if (isViewerMode) {
       setVoteNotice('Viewer Mode is active. Turn off Viewer Mode to record votes.');
       return;
@@ -153,6 +175,61 @@ export const BillsList: React.FC<BillsListProps> = ({
     }
   };
 
+  const handleConfirmEndVoting = async () => {
+    if (!confirmEndBill || isFreezingBill) return;
+    const targetBill = confirmEndBill;
+    if (targetBill.votingEnded) {
+      setConfirmEndBill(null);
+      return;
+    }
+
+    setIsFreezingBill(true);
+    setVoteNotice(null);
+
+    const stats = getVoteStats(targetBill);
+    const frozenStatus = evaluateBillStatus(
+      targetBill,
+      stats.yesCount,
+      stats.noCount,
+      stats.neutralCount
+    );
+    const now = getSystemTimestamp();
+
+    const frozenBill: LegislativeBill = {
+      ...targetBill,
+      status: frozenStatus,
+      frozenStatus,
+      votingEnded: true,
+      votingEndedAt: now,
+      frozenCounts: {
+        yes: stats.yesCount,
+        no: stats.noCount,
+        neutral: stats.neutralCount,
+        totalVoted: stats.totalVoted,
+        yesPct: Number(stats.yesPct.toFixed(2)),
+      },
+      updatedAt: now,
+    };
+
+    // Optimistic update
+    setLocalBills((prev) => prev.map((b) => (b.id === targetBill.id ? frozenBill : b)));
+    onUpdateBill?.(frozenBill);
+
+    try {
+      await firestoreService.saveBill(frozenBill);
+      setConfirmEndBill(null);
+      setVoteNotice(`Voting ended. Bill frozen with status "${frozenStatus}".`);
+    } catch (error) {
+      console.error('Error ending voting:', error);
+      setLocalBills((prev) => prev.map((b) => (b.id === targetBill.id ? targetBill : b)));
+      onUpdateBill?.(targetBill);
+      setConfirmEndBill(null);
+      setVoteNotice('Failed to end voting and freeze record.');
+    } finally {
+      setIsFreezingBill(false);
+    }
+  };
+
   const selectedBill = useMemo(() => {
     return localBills.find((b) => b.id === selectedBillId);
   }, [localBills, selectedBillId]);
@@ -201,6 +278,7 @@ export const BillsList: React.FC<BillsListProps> = ({
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {sortedBills.map((bill) => {
           const meta = getBillTypeMeta(bill);
+          const displayStatus = getDisplayStatus(bill);
           return (
             <motion.div
               key={bill.id}
@@ -217,9 +295,10 @@ export const BillsList: React.FC<BillsListProps> = ({
                     {renderTypeIcon(bill, 24)}
                   </div>
                   <div
-                    className={`px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest border ${getStatusStyles(bill.status)}`}
+                    className={`px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest border flex items-center gap-1 ${getStatusStyles(displayStatus)}`}
                   >
-                    {bill.status}
+                    {bill.votingEnded && <Lock size={10} />}
+                    <span>{displayStatus}</span>
                   </div>
                 </div>
 
@@ -236,6 +315,12 @@ export const BillsList: React.FC<BillsListProps> = ({
                         className={`text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded border ${getTypeBadgeStyles(bill)}`}
                       >
                         {meta.shortLabel}
+                      </span>
+                    )}
+                    {bill.votingEnded && (
+                      <span className="text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded border bg-amber-500/10 text-amber-300 border-amber-500/25 flex items-center gap-1">
+                        <Lock size={9} />
+                        Frozen
                       </span>
                     )}
                   </div>
@@ -268,6 +353,8 @@ export const BillsList: React.FC<BillsListProps> = ({
             const meta = getBillTypeMeta(selectedBill);
             const eligibleVoters = getEligibleVotersForBill(selectedBill);
             const stats = getVoteStats(selectedBill);
+            const displayStatus = getDisplayStatus(selectedBill);
+            const isLocked = Boolean(selectedBill.votingEnded);
 
             return (
               <div className="fixed inset-0 z-[110] flex items-center justify-center p-4">
@@ -305,6 +392,12 @@ export const BillsList: React.FC<BillsListProps> = ({
                           >
                             {meta.label}
                           </span>
+                          {isLocked && (
+                            <span className="text-[9px] font-black uppercase tracking-widest px-2 py-0.5 rounded border bg-amber-500/15 text-amber-300 border-amber-500/30 flex items-center gap-1">
+                              <Lock size={9} />
+                              Voting Ended
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -345,7 +438,7 @@ export const BillsList: React.FC<BillsListProps> = ({
                         </section>
 
                         <section>
-                          <div className="flex items-center justify-between mb-4">
+                          <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                             <div className="flex flex-wrap items-center gap-2">
                               <h5 className="text-[10px] font-black uppercase tracking-widest text-[#FFD700]">
                                 {meta.isCabinet ? 'Cabinet Voting' : 'Legislative Voting'}
@@ -362,18 +455,42 @@ export const BillsList: React.FC<BillsListProps> = ({
                                 )
                               </span>
                             </div>
-                            {assembly.isActive !== false && !isViewerMode && (
-                              <button
-                                type="button"
-                                onClick={() => setIsVotingMode(!isVotingMode)}
-                                className="text-[10px] font-black uppercase tracking-widest text-[#FFD700] bg-[#FFD700]/10 px-3 py-1 rounded-full hover:bg-[#FFD700]/20 transition-colors cursor-pointer"
-                              >
-                                {isVotingMode ? 'Summary View' : 'Record Votes'}
-                              </button>
+                            {assembly.isActive !== false && !isViewerMode && !isLocked && (
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setIsVotingMode(!isVotingMode)}
+                                  className="text-[10px] font-black uppercase tracking-widest text-[#FFD700] bg-[#FFD700]/10 px-3 py-1.5 rounded-full hover:bg-[#FFD700]/20 transition-colors cursor-pointer"
+                                >
+                                  {isVotingMode ? 'Summary View' : 'Record Votes'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmEndBill(selectedBill)}
+                                  className="text-[10px] font-black uppercase tracking-widest text-rose-300 bg-rose-500/15 border border-rose-500/30 px-3 py-1.5 rounded-full hover:bg-rose-500/25 transition-colors cursor-pointer flex items-center gap-1.5"
+                                >
+                                  <Lock size={11} />
+                                  <span>End Voting</span>
+                                </button>
+                              </div>
                             )}
                           </div>
 
-                          {meta.isCabinet && (
+                          {isLocked && (
+                            <div className="mb-3 flex items-start gap-2.5 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3.5 py-2.5 text-amber-200 text-[11px]">
+                              <Lock size={14} className="text-amber-400 shrink-0 mt-0.5" />
+                              <p>
+                                Voting has ended and this record is frozen as{' '}
+                                <span className="font-black uppercase">{displayStatus}</span>
+                                {selectedBill.votingEndedAt
+                                  ? ` on ${formatAppDate(selectedBill.votingEndedAt)}`
+                                  : ''}
+                                . Votes can no longer be edited.
+                              </p>
+                            </div>
+                          )}
+
+                          {meta.isCabinet && !isLocked && (
                             <p className="text-[11px] text-purple-300/80 mb-3 bg-purple-500/10 border border-purple-500/20 rounded-xl px-3.5 py-2">
                               Only Chief Minister, Deputy Chief Minister, and MLAs promoted to ministerial posts are eligible to vote on this Cabinet Bill.
                             </p>
@@ -423,7 +540,8 @@ export const BillsList: React.FC<BillsListProps> = ({
                                     </div>
 
                                     <div className="flex items-center gap-1.5 shrink-0">
-                                      {isVotingMode &&
+                                      {!isLocked &&
+                                      isVotingMode &&
                                       assembly.isActive !== false &&
                                       !isViewerMode &&
                                       member.isActive !== false ? (
@@ -522,9 +640,10 @@ export const BillsList: React.FC<BillsListProps> = ({
                                 Status
                               </span>
                               <span
-                                className={`px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-widest border ${getStatusStyles(selectedBill.status)}`}
+                                className={`px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-widest border flex items-center gap-1 ${getStatusStyles(displayStatus)}`}
                               >
-                                {selectedBill.status}
+                                {isLocked && <Lock size={10} />}
+                                <span>{displayStatus}</span>
                               </span>
                             </div>
 
@@ -624,6 +743,21 @@ export const BillsList: React.FC<BillsListProps> = ({
                                 </p>
                               </div>
                             </div>
+                            {isLocked && selectedBill.votingEndedAt && (
+                              <div className="flex gap-3">
+                                <div className="p-2 bg-amber-500/10 rounded-lg text-amber-400">
+                                  <Lock size={14} />
+                                </div>
+                                <div>
+                                  <p className="text-[10px] text-amber-400/80 font-black uppercase tracking-widest">
+                                    Voting Ended
+                                  </p>
+                                  <p className="text-xs font-bold text-amber-200">
+                                    {formatAppDate(selectedBill.votingEndedAt)}
+                                  </p>
+                                </div>
+                              </div>
+                            )}
                             <div className="flex gap-3">
                               <div className="p-2 bg-white/5 rounded-lg text-gray-500">
                                 <Scale size={14} />
@@ -650,6 +784,101 @@ export const BillsList: React.FC<BillsListProps> = ({
                         )}
                       </div>
                     </div>
+                  </div>
+                </motion.div>
+              </div>
+            );
+          })()}
+      </AnimatePresence>
+
+      {/* Confirm End Voting Dialog */}
+      <AnimatePresence>
+        {confirmEndBill &&
+          (() => {
+            const confirmStats = getVoteStats(confirmEndBill);
+            const finalStatus = evaluateBillStatus(
+              confirmEndBill,
+              confirmStats.yesCount,
+              confirmStats.noCount,
+              confirmStats.neutralCount
+            );
+            return (
+              <div className="fixed inset-0 z-[130] flex items-center justify-center p-4">
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  onClick={() => !isFreezingBill && setConfirmEndBill(null)}
+                  className="absolute inset-0 bg-black/85 backdrop-blur-sm"
+                />
+                <motion.div
+                  initial={{ scale: 0.92, opacity: 0, y: 16 }}
+                  animate={{ scale: 1, opacity: 1, y: 0 }}
+                  exit={{ scale: 0.92, opacity: 0, y: 16 }}
+                  className="w-full max-w-md glass-card border border-rose-500/30 p-6 relative space-y-5"
+                >
+                  <div className="flex items-start gap-3.5">
+                    <div className="p-3 rounded-2xl bg-rose-500/15 text-rose-400 border border-rose-500/25 shrink-0">
+                      <Lock size={22} />
+                    </div>
+                    <div className="space-y-1">
+                      <h4 className="text-lg font-black uppercase tracking-tight text-white">
+                        End Voting?
+                      </h4>
+                      <p className="text-xs text-gray-400 leading-relaxed">
+                        Are you sure you want to end voting for{' '}
+                        <span className="text-white font-bold">{confirmEndBill.billName}</span>?
+                        This will permanently freeze the bill record and disable any further edits to votes.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-2.5 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-black uppercase tracking-widest text-gray-400">
+                        Final Frozen Status
+                      </span>
+                      <span
+                        className={`px-2.5 py-0.5 rounded text-[10px] font-black uppercase tracking-widest border ${getStatusStyles(finalStatus)}`}
+                      >
+                        {finalStatus}
+                      </span>
+                    </div>
+                    <div className="h-px bg-white/5" />
+                    <div className="grid grid-cols-3 gap-2 text-center">
+                      <div>
+                        <p className="text-[10px] font-black uppercase text-emerald-400">Yes</p>
+                        <p className="text-base font-black text-white">{confirmStats.yesCount}</p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] font-black uppercase text-rose-400">No</p>
+                        <p className="text-base font-black text-white">{confirmStats.noCount}</p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] font-black uppercase text-amber-400">Neutral</p>
+                        <p className="text-base font-black text-white">{confirmStats.neutralCount}</p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-end gap-3 pt-1">
+                    <button
+                      type="button"
+                      disabled={isFreezingBill}
+                      onClick={() => setConfirmEndBill(null)}
+                      className="px-5 py-2.5 rounded-xl font-black uppercase tracking-widest text-xs text-gray-400 hover:text-white hover:bg-white/5 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isFreezingBill}
+                      onClick={handleConfirmEndVoting}
+                      className="px-6 py-2.5 rounded-xl bg-rose-500 hover:bg-rose-400 text-black font-black uppercase tracking-widest text-xs transition-all flex items-center gap-2 cursor-pointer disabled:opacity-50 shadow-lg shadow-rose-500/20"
+                    >
+                      <Lock size={13} />
+                      <span>{isFreezingBill ? 'Freezing...' : 'Yes, End & Freeze'}</span>
+                    </button>
                   </div>
                 </motion.div>
               </div>

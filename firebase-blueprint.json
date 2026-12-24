@@ -120,6 +120,10 @@
                     "billType": { "type": "string" },
                     "billSubType": { "type": "string" },
                     "status": { "type": "string" },
+                    "votingEnded": { "type": "boolean" },
+                    "votingEndedAt": { "type": "number" },
+                    "frozenStatus": { "type": "string" },
+                    "frozenCounts": { "type": "map" },
                     "votes": { "type": "map" },
                     "createdAt": { "type": "number" },
                     "updatedAt": { "type": "number" }
