@@ -248,6 +248,9 @@ export interface LegislativeOrder {
   updatedAt: number;
 }
 
+export type BillType = 'legislative' | 'cabinet';
+export type LegislativeBillSubType = 'ordinary' | 'constitutional_amendment';
+
 export interface LegislativeBill {
   id: string;
   billNo: string;
@@ -257,6 +260,8 @@ export interface LegislativeBill {
   presenterName: string;
   presenterConstituency: string;
   assemblyId: string;
+  billType?: BillType;
+  billSubType?: LegislativeBillSubType;
   votes: {[personId: string]: 'yes' | 'no' | 'neutral'};
   status: 'Passed' | 'Rejected' | 'Withheld';
   createdAt: number;

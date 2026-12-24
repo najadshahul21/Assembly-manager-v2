@@ -117,7 +117,11 @@
                     "presenterName": { "type": "string" },
                     "presenterConstituency": { "type": "string" },
                     "assemblyId": { "type": "string" },
+                    "billType": { "type": "string" },
+                    "billSubType": { "type": "string" },
+                    "status": { "type": "string" },
                     "votes": { "type": "map" },
+                    "createdAt": { "type": "number" },
                     "updatedAt": { "type": "number" }
                   }
                 }

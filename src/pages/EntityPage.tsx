@@ -4913,6 +4913,8 @@ export const EntityPage: React.FC = () => {
                 bills={bills} 
                 assembly={entity as Assembly} 
                 members={assemblyMembers} 
+                designations={designationsList}
+                persons={personsList}
                 onUpdateBill={handleUpdateBill}
               />
               
@@ -4921,6 +4923,8 @@ export const EntityPage: React.FC = () => {
                 onClose={() => setIsCreateBillModalOpen(false)}
                 assembly={entity as Assembly}
                 members={assemblyMembers}
+                designations={designationsList}
+                persons={personsList}
                 onBillCreated={handleUpdateBill}
               />
             </div>

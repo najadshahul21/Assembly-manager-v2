@@ -672,5 +672,240 @@ export function getAssemblyLeaders(
   return result;
 }
 
+export interface CabinetVoterMember {
+  id: string;
+  uniqueKey: string;
+  name: string;
+  constituencyName: string;
+  partyId?: string;
+  imageUrl?: string;
+  cabinetRoles: string[];
+  isActive: boolean;
+}
+
+/**
+ * Resolves the eligible Cabinet members who can vote on a Cabinet bill:
+ * Chief Minister, Deputy Chief Minister, and MLAs promoted to ministerial posts.
+ * Strictly excludes non-ministerial roles such as Speaker, Deputy Speaker,
+ * Chief Secretary, Leader of Opposition, and Deputy Leader of Opposition.
+ */
+export function getCabinetVotingMembers(
+  assembly: Assembly | null | undefined,
+  assemblyMembers: any[],
+  designations?: Designation[],
+  persons?: Person[]
+): CabinetVoterMember[] {
+  if (!assembly) return [];
+
+  const asmId = assembly.id;
+  const isAsmActive = assembly.isActive !== false;
+  const personsMap = new Map<string, Person>((persons || []).map((p) => [p.id, p]));
+  const assemblyMemberMap = new Map<string, any>();
+  (assemblyMembers || []).forEach((m) => {
+    if (m && m.id) {
+      const existing = assemblyMemberMap.get(m.id);
+      if (!existing || (m.isActive !== false && existing.isActive === false)) {
+        assemblyMemberMap.set(m.id, m);
+      }
+    }
+  });
+
+  const isMinisterPost = (roleName: string): boolean => {
+    if (!roleName) return false;
+    const lower = roleName.trim().toLowerCase();
+    if (lower.includes('opposition') || lower.includes('speaker') || lower.includes('secretary')) {
+      return false;
+    }
+    return lower.includes('minister');
+  };
+
+  const entryMap = new Map<string, { personId: string; roles: Set<string> }>();
+
+  const addRole = (personId: string | undefined, roleName: string) => {
+    if (!personId || personId === 'vacant') return;
+    const cleanRole = roleName.trim();
+    if (!cleanRole) return;
+    const person = personsMap.get(personId);
+    if (person?.isSuspended) return;
+
+    // For active assemblies, exclude members who have explicitly vacated their seat
+    const memberRecord = assemblyMemberMap.get(personId);
+    if (isAsmActive && memberRecord && memberRecord.isActive === false) {
+      // Allow CM/DCM from assembly.leaders only if actively set there
+      const isLeader =
+        assembly.leaders?.chiefMinister === personId ||
+        assembly.leaders?.deputyChiefMinister === personId;
+      if (!isLeader) return;
+    }
+
+    if (!entryMap.has(personId)) {
+      entryMap.set(personId, { personId, roles: new Set() });
+    }
+    entryMap.get(personId)!.roles.add(cleanRole);
+  };
+
+  // 1. Chief Minister & Deputy Chief Minister from assembly leadership
+  const leadersSource = isAsmActive
+    ? assembly.leaders
+    : getAssemblyLeaders(assembly, designations, persons);
+
+  if (leadersSource?.chiefMinister && leadersSource.chiefMinister !== 'vacant') {
+    addRole(leadersSource.chiefMinister, 'Chief Minister');
+  }
+  if (leadersSource?.deputyChiefMinister && leadersSource.deputyChiefMinister !== 'vacant') {
+    addRole(leadersSource.deputyChiefMinister, 'Deputy Chief Minister');
+  }
+
+  // 2. Ministerial designations belonging to this assembly
+  (designations || []).forEach((d) => {
+    if (!d || d.assemblyId !== asmId || !isMinisterPost(d.name || '')) return;
+    if (d.incumbentId && d.incumbentId !== 'vacant') {
+      addRole(d.incumbentId, d.name);
+    } else if (!isAsmActive && Array.isArray(d.history) && d.history.length > 0) {
+      const validHistory = d.history.filter((h) => h.personId && h.personId !== 'vacant');
+      if (validHistory.length > 0) {
+        const expiryEntry = [...validHistory].reverse().find((h) => h.reason === 'expiry');
+        addRole(
+          expiryEntry ? expiryEntry.personId : validHistory[validHistory.length - 1].personId,
+          d.name
+        );
+      }
+    }
+  });
+
+  // 3. Ministerial roles from person.assemblyRoles (and roleHistory for dissolved assemblies)
+  (persons || []).forEach((p) => {
+    if (!p || p.isSuspended) return;
+    const activeRolesStr = p.assemblyRoles?.[asmId];
+    if (activeRolesStr) {
+      activeRolesStr
+        .split(',')
+        .map((r) => r.trim())
+        .filter(isMinisterPost)
+        .forEach((role) => addRole(p.id, role));
+    }
+    if (!isAsmActive && Array.isArray(p.roleHistory)) {
+      p.roleHistory.forEach((h) => {
+        if (h.assemblyId === asmId && isMinisterPost(h.role || '')) {
+          addRole(p.id, h.role);
+        }
+      });
+    }
+  });
+
+  const getCabinetRank = (roles: string[]): number => {
+    const joined = roles.join(' ').toLowerCase();
+    if (joined.includes('chief minister') && !joined.includes('deputy')) return 1;
+    if (joined.includes('deputy chief minister')) return 2;
+    return 3;
+  };
+
+  const results: CabinetVoterMember[] = [];
+  entryMap.forEach(({ personId, roles }) => {
+    const person = personsMap.get(personId);
+    const member = assemblyMemberMap.get(personId);
+    if (!person && !member) return;
+
+    const rolesArr = Array.from(roles);
+    results.push({
+      id: personId,
+      uniqueKey: `cabinet-${personId}`,
+      name: person?.name || member?.name || 'Minister',
+      constituencyName: member?.constituencyName || person?.constituencyName || 'Legislative Cabinet',
+      partyId: person?.partyId || member?.partyId,
+      imageUrl: person?.imageUrl || member?.imageUrl,
+      cabinetRoles: rolesArr,
+      isActive: member ? member.isActive !== false : true,
+    });
+  });
+
+  return results.sort((a, b) => {
+    const rankDiff = getCabinetRank(a.cabinetRoles) - getCabinetRank(b.cabinetRoles);
+    if (rankDiff !== 0) return rankDiff;
+    return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+  });
+}
+
+/**
+ * Returns display metadata and pass threshold percentage for a bill.
+ */
+export function getBillTypeMeta(bill: {
+  billType?: 'legislative' | 'cabinet';
+  billSubType?: 'ordinary' | 'constitutional_amendment';
+}): {
+  label: string;
+  shortLabel: string;
+  requiredYesPct: number;
+  isLegacy: boolean;
+  isCabinet: boolean;
+  isConstitutional: boolean;
+} {
+  if (!bill.billType) {
+    return {
+      label: 'Legislative Bill',
+      shortLabel: 'Legacy',
+      requiredYesPct: 51,
+      isLegacy: true,
+      isCabinet: false,
+      isConstitutional: false,
+    };
+  }
+  if (bill.billType === 'cabinet') {
+    return {
+      label: 'Cabinet Bill',
+      shortLabel: 'Cabinet • 51%',
+      requiredYesPct: 51,
+      isLegacy: false,
+      isCabinet: true,
+      isConstitutional: false,
+    };
+  }
+  if (bill.billSubType === 'constitutional_amendment') {
+    return {
+      label: 'Constitutional Amendment Bill',
+      shortLabel: 'Constitutional • 75%',
+      requiredYesPct: 75,
+      isLegacy: false,
+      isCabinet: false,
+      isConstitutional: true,
+    };
+  }
+  return {
+    label: 'Ordinary Bill',
+    shortLabel: 'Ordinary • 51%',
+    requiredYesPct: 51,
+    isLegacy: false,
+    isCabinet: false,
+    isConstitutional: false,
+  };
+}
+
+/**
+ * Evaluates a bill's status from recorded votes.
+ * - Legacy bills without billType keep original simple majority behavior (yes > no).
+ * - New Ordinary & Cabinet bills require >= 51% Yes votes of total members voted.
+ * - Constitutional Amendment bills require >= 75% Yes votes of total members voted.
+ */
+export function evaluateBillStatus(
+  bill: { billType?: 'legislative' | 'cabinet'; billSubType?: 'ordinary' | 'constitutional_amendment' },
+  yesCount: number,
+  noCount: number,
+  neutralCount: number
+): 'Passed' | 'Rejected' | 'Withheld' {
+  const totalVoted = yesCount + noCount + neutralCount;
+  if (totalVoted === 0) return 'Withheld';
+
+  if (!bill.billType) {
+    if (yesCount > noCount) return 'Passed';
+    if (noCount > yesCount) return 'Rejected';
+    return 'Withheld';
+  }
+
+  const { requiredYesPct } = getBillTypeMeta(bill);
+  const yesPct = (yesCount / totalVoted) * 100;
+  return yesPct >= requiredYesPct ? 'Passed' : 'Rejected';
+}
+
+
 
 
